@@ -60,6 +60,7 @@ button:disabled { background: #9db8a8; cursor: default; }
 const PASS_KEY = "promo_pages_pass_v1";
 const DKEY_KEY = "promo_pages_key_v2"; // derived key per salt: no slow key derivation on every open
 const DATA_CACHE = "promo-data-v2";
+const UPDATE_WAIT_MS = 5000;
 
 function b64ToBytes(b64) {
   const bin = atob(b64);
@@ -102,12 +103,12 @@ async function netManifest() {
 async function cachedManifest(cache) {
   try { const r = cache && await cache.match(new URL("m.json", location.href).href); return r ? await r.json() : null; } catch (e) { return null; }
 }
-async function getFile(cache, name, allowNet) {
+async function getFile(cache, name, allowNet, reload) {
   const url = new URL("c/" + name + ".bin", location.href).href;
   let r = cache ? await cache.match(url) : null;
   if (!r) {
     if (!allowNet) return null;
-    r = await fetchT(url, {}, 90000);
+    r = await fetchT(url, reload ? { cache: "reload" } : {}, 90000);
     if (!r.ok) throw new Error("HTTP " + r.status);
     if (cache) await cache.put(url, r.clone());
   }
@@ -125,6 +126,16 @@ async function deriveRaw(password, m, save) {
   return bits;
 }
 
+// The app file. A damaged copy on the phone is thrown away and downloaded again (it used to look like a wrong password).
+async function getApp(key, cache, name, allowNet) {
+  for (let i = 0; i < 2; i++) {
+    const blob = await getFile(cache, name, allowNet, i > 0);
+    if (!blob) return null;
+    try { return await gunzip(await aesDecrypt(key, blob)); }
+    catch (e) { if (cache) await cache.delete(new URL("c/" + name + ".bin", location.href).href); }
+  }
+  throw new Error("файл сайта повреждён, попробуйте ещё раз позже.");
+}
 async function openWith(m, password, save, cache, allowNet) {
   const raw = await deriveRaw(password, m, save);
   const key = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["decrypt"]);
@@ -132,11 +143,11 @@ async function openWith(m, password, save, cache, allowNet) {
     await aesDecrypt(key, b64ToBytes(m.chk)); // wrong password -> OperationError
   } catch (e) {
     localStorage.removeItem(DKEY_KEY);
+    e.badPass = true;
     throw e;
   }
-  const blob = await getFile(cache, m.app, allowNet);
-  if (!blob) return null;
-  const html = await gunzip(await aesDecrypt(key, blob));
+  const html = await getApp(key, cache, m.app, allowNet);
+  if (!html) return null;
   return html.replace("/*__QR_BOOT__*/null", JSON.stringify({ k: bytesToB64(raw), cache: DATA_CACHE, app: m.app }));
 }
 
@@ -152,13 +163,22 @@ async function unlock(password, save) {
     const old = await cachedManifest(cache);
     let html = null;
     if (fresh) {
-      try {
-        if (!old || old.app !== fresh.app) status("Загрузка обновления...");
-        html = await openWith(fresh, password, save, cache, true);
-        if (html && cache) await cache.put(new URL("m.json", location.href).href,
+      const update = old && old.app !== fresh.app;
+      if (!old || update) status("Загрузка обновления...");
+      const load = openWith(fresh, password, save, cache, true).then(async function (h) {
+        if (h && cache) await cache.put(new URL("m.json", location.href).href,
           new Response(JSON.stringify(fresh), { headers: { "Content-Type": "application/json" } }));
+        return h;
+      });
+      load.catch(function () {});
+      try {
+        // Slow connection: after a few seconds open the version already on the phone, the new one
+        // keeps downloading and opens next time.
+        if (update) html = await Promise.race([load, new Promise(function (r) { setTimeout(r, UPDATE_WAIT_MS, null); })]);
+        if (update && !html) html = await openWith(old, password, save, cache, false).catch(function () { return null; });
+        if (!html) html = await load;
       } catch (e) {
-        if (e && e.name === "OperationError") throw e;
+        if (e && e.badPass) throw e;
         html = null; // update could not be downloaded: open the version already on the phone
       }
     }
@@ -172,7 +192,7 @@ async function unlock(password, save) {
   } catch (e) {
     document.getElementById("loadBox").style.display = "none";
     document.getElementById("lockCard").style.display = "block";
-    if (e && e.name === "OperationError") {
+    if (e && e.badPass) {
       localStorage.removeItem(PASS_KEY);
       err.textContent = "Неверный пароль. Попробуйте ещё раз.";
     } else if (typeof DecompressionStream === "undefined" || !window.crypto || !crypto.subtle) {
